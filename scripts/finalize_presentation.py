@@ -72,7 +72,7 @@ def body_placeholder(shape: ET._Element) -> ET._Element | None:
 
 def contains_content(shape: ET._Element) -> bool:
     """Keep real text or embedded content; default editing prompts are empty."""
-    if shape.xpath(".//a:blip | .//a:graphic", namespaces=NS):
+    if shape.xpath(".//a:blip | .//a:graphic | .//m:oMath", namespaces=NS):
         return True
     text = "".join(shape.xpath(".//a:t/text()", namespaces=NS)).strip()
     return bool(text) and not text.casefold().startswith(

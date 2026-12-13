@@ -12,9 +12,10 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-from pathlib import Path
 import re
 import unicodedata
+from collections.abc import Callable
+from pathlib import Path
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from lxml import etree as ET
@@ -27,6 +28,8 @@ A14 = "http://schemas.microsoft.com/office/drawing/2010/main"
 MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 NS = {"p": P, "a": A, "m": M, "a14": A14, "mc": MC}
 EMU_PER_PT = 12700
+MAX_MACRO_CHARS = 65536
+SizeLookup = Callable[[str | None, str | None, int], float | None]
 
 SYMBOLS = {
     "le": "≤", "leq": "≤", "ge": "≥", "geq": "≥", "ne": "≠", "neq": "≠", "ll": "≪", "gg": "≫",
@@ -118,13 +121,18 @@ class Parser:
             out += token
         raise ValueError("缺少右花括号 }")
 
-    def text_group(self) -> str:
+    def text_group(self, *, literal: bool = False) -> str:
         """Read {...} as text: spacing commands become spaces and escapes become their characters."""
         raw = self.raw_group()
         spaces = {"\\,": "\u2009", "\\:": "\u2005", "\\;": "\u2005", "\\ ": " ", "\\!": "",
                   "\\quad": "\u2003", "\\qquad": "\u2003\u2003"}
         for command, value in spaces.items():
-            raw = re.sub(re.escape(command) + (r"(?![A-Za-z]) ?" if command[-1].isalpha() else ""), value, raw)
+            boundary = r"(?![A-Za-z]) ?" if command[-1].isalpha() else ""
+            raw = re.sub(re.escape(command) + boundary, value, raw)
+        if re.search(r"\\(?![{}%&#_$])", raw):
+            raise ValueError("文字或字体命令内不支持嵌套命令，请将公式写在命令外")
+        if not literal and re.search(r"(?<!\\)[_^{}]", raw):
+            raise ValueError("请将上下标和分组写在字体命令外，例如 \\mathbf{x}_i")
         return re.sub(r"\\([{}%&#_$])", r"\1", raw)
 
     def optional(self) -> list | None:
@@ -157,8 +165,12 @@ class Parser:
         sub = sup = None
         while self.peek() in ("_", "^"):
             if self.next() == "_":
+                if sub is not None:
+                    raise ValueError("同一项有多个下标，请用花括号分组")
                 sub = self.argument()
             else:
+                if sup is not None:
+                    raise ValueError("同一项有多个上标，请用花括号分组")
                 sup = self.argument()
         if sub is None and sup is None:
             return base
@@ -168,6 +180,8 @@ class Parser:
         model = self.optional()
         name = self.raw_group().strip()
         if model is not None:
+            if model != [("ch", c) for c in "HTML"] or not re.fullmatch(r"#?[0-9A-Fa-f]{6}", name):
+                raise ValueError("请使用 \\color[HTML]{RRGGBB} 指定六位颜色值")
             return name.lstrip("#").upper()
         if re.fullmatch(r"#?[0-9A-Fa-f]{6}", name):
             return name.lstrip("#").upper()
@@ -192,15 +206,16 @@ class Parser:
         if name in ACCENTS:
             return ("acc", ACCENTS[name], self.argument())
         if name in ("mathrm", "text", "textrm", "operatorname", "mathup"):
-            return ("txt", self.text_group(), "p")
+            literal = name in ("text", "textrm", "operatorname")
+            return ("txt", self.text_group(literal=literal), "p")
         if name in ("mathit",):
             return ("grp", [("ch", c) for c in self.text_group()])
         if name in ("mathbf", "boldsymbol", "bm"):
             return ("txt", "".join(bold_char(c) for c in self.text_group()), "p")
         if name == "mathbb":
-            return ("txt", "".join(double_struck(c) for c in self.raw_group()), "p")
+            return ("txt", "".join(double_struck(c) for c in self.text_group()), "p")
         if name == "mathcal":
-            return ("txt", "".join(script_char(c) for c in self.raw_group()), "p")
+            return ("txt", "".join(script_char(c) for c in self.text_group()), "p")
         if name in ("color", "textcolor"):
             rgb = self.color()
             return ("col", rgb, self.argument())
@@ -249,12 +264,27 @@ def expand_macros(source: str, macros: dict[str, str]) -> str:
     """Replace user macros (e.g. {"E": "\\mathbb{E}"}) before parsing."""
     if not macros:
         return source
+    if len(source) > MAX_MACRO_CHARS:
+        raise ValueError("公式太长，无法展开宏")
     pattern = re.compile(r"\\(" + "|".join(sorted(map(re.escape, macros), key=len, reverse=True))
                          + r")(?![A-Za-z])")
     for _ in range(10):
-        expanded = pattern.sub(lambda match: macros[match.group(1)], source)
+        # Bound the expansion before joining it, even for self-replicating macros.
+        size = len(source)
+
+        def substitute(match: re.Match[str]) -> str:
+            nonlocal size
+            value = macros[match.group(1)]
+            size += len(value) - len(match.group(0))
+            if size > MAX_MACRO_CHARS:
+                raise ValueError("公式宏展开过长，请检查循环定义")
+            return value
+
+        expanded = pattern.sub(substitute, source)
         if expanded == source:
-            return expanded
+            if pattern.search(source):
+                raise ValueError("宏定义循环展开")
+            return source
         source = expanded
     raise ValueError("宏定义循环展开")
 
@@ -282,7 +312,13 @@ def load_macros(path: Path) -> dict[str, str]:
     """
     text = path.read_text(encoding="utf-8")
     if path.suffix.lower() == ".json":
-        return {key.lstrip("\\"): value for key, value in json.loads(text).items()}
+        values = json.loads(text)
+        if not isinstance(values, dict) or not all(
+            re.fullmatch(r"\\?[A-Za-z]+", key) and isinstance(value, str)
+            for key, value in values.items()
+        ):
+            raise ValueError("JSON 宏应为命令名到字符串的映射")
+        return {key.lstrip("\\"): value for key, value in values.items()}
     text = re.sub(r"(?<!\\)%.*", "", text)
     macros = {}
     pattern = re.compile(r"\\(newcommand|renewcommand|providecommand|DeclareMathOperator)\*?\s*"
@@ -452,7 +488,9 @@ class Emitter:
         return [element]
 
 
-def equation(tree: list, style: dict, fill: ET._Element | None, display: bool, align: str) -> ET._Element:
+def equation(
+    tree: list, style: dict, fill: ET._Element | None, display: bool, align: str,
+) -> ET._Element:
     wrapper = ET.Element(f"{{{A14}}}m", nsmap={"a14": A14, "m": M, "a": A})
     parent = wrapper
     if display:
@@ -463,7 +501,9 @@ def equation(tree: list, style: dict, fill: ET._Element | None, display: bool, a
 
 
 # ------------------------------------------------------------------ plain-text fallback
-def plain_spans(nodes: list, level: str = "", color: str | None = None) -> list[tuple[str, str, str | None]]:
+def plain_spans(
+    nodes: list, level: str = "", color: str | None = None,
+) -> list[tuple[str, str, str | None]]:
     """Return (text, "" | "sub" | "sup", rgb) spans for viewers without Office Math."""
     out: list[tuple[str, str, str | None]] = []
 
@@ -499,6 +539,12 @@ def plain_spans(nodes: list, level: str = "", color: str | None = None) -> list[
                     add(*span)
                 add((")" if wrap else "") + sep)
         elif kind == "rad":
+            if node[1]:
+                degree = "".join(span[0] for span in plain_spans(node[1]))
+                if degree.isascii() and degree.isdigit():
+                    add(degree.translate(str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")))
+                else:
+                    add(degree, "sup")
             add("√(")
             for span in plain_spans(node[2], level, color):
                 add(*span)
@@ -533,12 +579,35 @@ def has_math(text: str) -> bool:
     return MATH_SPAN.search(text) is not None
 
 
+def split_formula(paragraph: ET._Element) -> str | None:
+    """Find a formula spanning multiple runs before either copy is modified."""
+    parts = paragraph.xpath("a:r/a:t/text()", namespaces=NS)
+    if len(parts) < 2:
+        return None
+    matches = iter(MATH_SPAN.finditer("".join(parts)))
+    match = next(matches, None)
+    boundary = 0
+    for part in parts[:-1]:
+        boundary += len(part)
+        while match and match.end() <= boundary:
+            match = next(matches, None)
+        if match is None:
+            return None
+        if match.start() < boundary:
+            return match.group(0)
+    return None
+
+
 def run_size(run: ET._Element, paragraph: ET._Element) -> float | None:
     """Font size in hundredths of a point from the run, the paragraph or the text box list style."""
     props = run.find("a:rPr", NS)
     if props is not None and props.get("sz"):
         return float(props.get("sz"))
     ppr = paragraph.find("a:pPr", NS)
+    if ppr is not None:
+        default = ppr.find("a:defRPr", NS)
+        if default is not None and default.get("sz"):
+            return float(default.get("sz"))
     level = int(ppr.get("lvl", "0")) + 1 if ppr is not None else 1
     body = paragraph.getparent()
     for xpath in (f"a:lstStyle/a:lvl{level}pPr/a:defRPr/@sz", "a:lstStyle/a:lvl1pPr/a:defRPr/@sz"):
@@ -678,7 +747,9 @@ def set_spacing(ppr: ET._Element, tag: str, points: float) -> None:
 
 
 class SlideConverter:
-    def __init__(self, style: dict, macros: dict[str, str], slide: int, inherited) -> None:
+    def __init__(
+        self, style: dict, macros: dict[str, str], slide: int, inherited: SizeLookup,
+    ) -> None:
         self.spacing: list[dict] = []
         self.math_trees: dict = {}
         self.style = style
@@ -707,10 +778,19 @@ class SlideConverter:
 
     def convert(self, choice: ET._Element, fallback: ET._Element) -> None:
         name = self.shape_name(choice)
-        choice_runs = [r for r in choice.iter(a("r")) if has_math("".join(r.xpath("a:t/text()", namespaces=NS)))]
-        fallback_runs = [r for r in fallback.iter(a("r")) if has_math("".join(r.xpath("a:t/text()", namespaces=NS)))]
-        for run, twin in zip(choice_runs, fallback_runs):
+        for paragraph in choice.iter(a("p")):
+            split = split_formula(paragraph)
+            if split is not None:
+                self.errors.append(
+                    f"第{self.slide}页 {name}: {split!r} 跨多个文本片段，请合并为同一格式后重试"
+                )
+                return
+        # Snapshot matching runs before replacing any nodes in either copy.
+        pairs = list(zip(choice.iter(a("r")), fallback.iter(a("r")), strict=True))
+        for run, twin in pairs:
             text = "".join(run.xpath("a:t/text()", namespaces=NS))
+            if not has_math(text):
+                continue
             paragraph = run.getparent()
             parts = split_math(text)
             try:
@@ -733,11 +813,17 @@ class SlideConverter:
             entry["items"].extend((tree, display) for tree in trees if tree is not None)
         entries = dict(self.paragraphs)
         self.check_layout()
-        trees_by_paragraph = {p: (e["items"], e.get("overflow", (0.0, 0.0)), e["size"]) for p, e in entries.items()}
+        trees_by_paragraph = {
+            p: (e["items"], e.get("overflow", (0.0, 0.0)), e["size"])
+            for p, e in entries.items()
+        }
         for shape in [choice] if choice.tag == f"{{{P}}}sp" else choice.iter(f"{{{P}}}sp"):
             self.check_height(shape, trees_by_paragraph)
 
-    def replace_choice(self, run, paragraph, parts, trees, display, size) -> None:
+    def replace_choice(
+        self, run: ET._Element, paragraph: ET._Element, parts: list[tuple[bool, str]],
+        trees: list[list | None], display: bool, size: float | None,
+    ) -> None:
         fill = run_fill(run)
         ppr = paragraph.find("a:pPr", NS)
         align = {"ctr": "center", "r": "right"}.get(ppr.get("algn") if ppr is not None else None, "left")
@@ -760,7 +846,9 @@ class SlideConverter:
         for offset, element in enumerate(new):
             paragraph.insert(position + offset, element)
 
-    def replace_fallback(self, run, parts, trees) -> None:
+    def replace_fallback(
+        self, run: ET._Element, parts: list[tuple[bool, str]], trees: list[list | None],
+    ) -> None:
         paragraph = run.getparent()
         position = list(paragraph).index(run)
         paragraph.remove(run)
@@ -822,7 +910,8 @@ class SlideConverter:
                 shape = body.getparent()
                 placeholder = shape.find("p:nvSpPr/p:nvPr/p:ph", NS) is not None
                 anchor = props.get("anchor") if props is not None else None
-                if need and props is not None and (anchor == "t" or (anchor is None and not placeholder)):
+                top_aligned = anchor == "t" or (anchor is None and not placeholder)
+                if need and props is not None and top_aligned:
                     old = int(props.get("tIns", "45720"))
                     if need * EMU_PER_PT > old:
                         props.set("tIns", str(int(need * EMU_PER_PT)))
@@ -832,15 +921,20 @@ class SlideConverter:
                 set_spacing(ppr, tag, need)
                 added[tag] = need
         if added:
-            self.spacing.append({"slide": self.slide, "shape": entry["shape"],
-                                 "formulas": ["".join(s[0] for s in plain_spans(t)) for t, _ in entry["items"]],
-                                 "spacing_pt": added})
+            self.spacing.append({
+                "slide": self.slide,
+                "shape": entry["shape"],
+                "formulas": ["".join(s[0] for s in plain_spans(t)) for t, _ in entry["items"]],
+                "spacing_pt": added,
+            })
 
     def check_height(self, shape: ET._Element, trees_by_paragraph: dict) -> None:
         """Estimate whether the text, with taller formula lines and added spacing, still fits."""
         ext = shape.find("p:spPr/a:xfrm/a:ext", NS)
         body = shape.find("p:txBody", NS)
-        if ext is None or body is None or not any(p in trees_by_paragraph for p in body.findall("a:p", NS)):
+        if ext is None or body is None:
+            return
+        if not any(p in trees_by_paragraph for p in body.findall("a:p", NS)):
             return
         # A shape set to grow with its text keeps its stored height until the app re-lays it out,
         # and WPS draws the stored height, so such shapes are checked as well.
@@ -854,8 +948,9 @@ class SlideConverter:
         for index, paragraph in enumerate(paragraphs):
             items, overflow, known = trees_by_paragraph.get(paragraph, ([], (0.0, 0.0), None))
             run = paragraph.find("a:r", NS)
-            size = known or (self.size(run, paragraph) if run is not None else run_size(paragraph, paragraph)) or 1800
-            size_pt = size / 100
+            if known is None:
+                known = self.size(run, paragraph) if run is not None else run_size(paragraph, paragraph)
+            size_pt = (known or 1800) / 100
             ppr = paragraph.find("a:pPr", NS)
             line = ppr.find("a:lnSpc/a:spcPct", NS) if ppr is not None else None
             factor = int(line.get("val")) / 100000 if line is not None else 1.2
@@ -944,7 +1039,7 @@ def related(data: dict[str, bytes], part: str, kind: str) -> str | None:
     return None
 
 
-def placeholder_sizes(data: dict[str, bytes], slide_part: str):
+def placeholder_sizes(data: dict[str, bytes], slide_part: str) -> SizeLookup:
     """Return a lookup (idx, type, level) -> inherited size from the slide layout and master."""
     layout = related(data, slide_part, "slideLayout")
     master = related(data, layout, "slideMaster") if layout else None
@@ -986,8 +1081,10 @@ def placeholder_sizes(data: dict[str, bytes], slide_part: str):
     return lookup
 
 
-def convert_slide(data: bytes, slide: int, style: dict, macros: dict[str, str],
-                  inherited=lambda *args: None) -> tuple[bytes | None, SlideConverter]:
+def convert_slide(
+    data: bytes, slide: int, style: dict, macros: dict[str, str],
+    inherited: SizeLookup = lambda *args: None,
+) -> tuple[bytes | None, SlideConverter]:
     root = ET.fromstring(data)
     converter = SlideConverter(style, macros, slide, inherited)
     sptree = root.find("p:cSld/p:spTree", NS)
@@ -996,22 +1093,27 @@ def convert_slide(data: bytes, slide: int, style: dict, macros: dict[str, str],
     for element in targets:
         fallback = copy.deepcopy(element)
         before = len(converter.errors)
+        previous = converter.count
         converter.convert(element, fallback)
-        if len(converter.errors) == before:
+        if len(converter.errors) == before and converter.count > previous:
             wrap(sptree, element, fallback)
     escaped = root.xpath(".//a:t[contains(text(), '\\$')]", namespaces=NS)
     for node in escaped:
         node.text = node.text.replace("\\$", "$")
-    if not targets and not escaped:
+    if not converter.count and not escaped:
         return None, converter
-    ET.cleanup_namespaces(root, top_nsmap={"a": A, "p": P}, keep_ns_prefixes=["a14", "mc", "m"])
+    # A namespace may be referenced only by mc:Ignorable or mc:Choice/@Requires.
+    # Preserve existing bindings when serializing a slide with other extensions.
     return ET.tostring(root, encoding="utf-8", xml_declaration=True, standalone=True), converter
 
 
 def slide_order(data: dict[str, bytes]) -> dict[str, int]:
     presentation = ET.fromstring(data["ppt/presentation.xml"])
     rels = ET.fromstring(data["ppt/_rels/presentation.xml.rels"])
-    targets = {node.get("Id"): "ppt/" + node.get("Target").lstrip("/").removeprefix("ppt/") for node in rels}
+    targets = {
+        node.get("Id"): "ppt/" + node.get("Target").lstrip("/").removeprefix("ppt/")
+        for node in rels
+    }
     ids = presentation.xpath("p:sldIdLst/p:sldId/@r:id", namespaces={
         "p": P, "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"})
     return {targets[rid]: number for number, rid in enumerate(ids, 1)}
@@ -1071,7 +1173,7 @@ def main() -> None:
     try:
         macros = load_macros(args.macros) if args.macros else {}
         result = apply(args.source, args.output, style, macros)
-    except (OSError, ValueError, KeyError, BadZipFile, ET.XMLSyntaxError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, KeyError, BadZipFile, ET.XMLSyntaxError) as error:
         parser.exit(1, f"{error}\n")
     print(json.dumps(result, ensure_ascii=False, indent=1))
 
