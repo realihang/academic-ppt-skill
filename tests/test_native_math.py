@@ -67,6 +67,47 @@ class NativeMathTest(unittest.TestCase):
         self.assertIsNone(second)
         self.assertEqual(repeated.count, 0)
 
+    def test_adjacent_equations_both_remain_inline(self) -> None:
+        data, report = math.convert_slide(make_slide("$x$", "$y$"), 1, STYLE, {})
+        self.assertEqual(report.count, 2)
+        self.assertIsNone(ET.fromstring(data).find(".//m:oMathPara", NS))
+
+    def test_invisible_delimiters_are_not_periods(self) -> None:
+        for text in (r"$\left.\frac{df}{dx}\right|_{x=0}$", r"$\left|x\right.$"):
+            with self.subTest(text=text):
+                root = converted(text)
+                self.assertNotIn(".", "".join(root.xpath(".//m:t/text()", namespaces=NS)))
+                self.assertNotIn(".", "".join(root.xpath(".//a:t/text()", namespaces=NS)))
+
+    def test_hyperlinks_survive_in_both_views(self) -> None:
+        root = ET.fromstring(make_slide(r"$\frac{a}{b}$"))
+        run = root.find(".//a:r", NS)
+        props = ET.Element(math.a("rPr"))
+        run.insert(0, props)
+        rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+        for name in ["hlinkClick", "hlinkMouseOver"]:
+            ET.SubElement(props, math.a(name)).set(rid, "rId9")
+        data, _ = math.convert_slide(ET.tostring(root), 1, STYLE, {})
+        new = ET.fromstring(data)
+        runs = new.xpath(".//mc:Choice//m:r | .//mc:Fallback//a:r", namespaces=NS)
+        self.assertGreaterEqual(len(runs), 3)
+        for item in runs:
+            for name in ["hlinkClick", "hlinkMouseOver"]:
+                self.assertEqual(item.find("a:rPr/a:" + name, NS).get(rid), "rId9")
+
+    def test_percentage_spacing_is_not_reduced(self) -> None:
+        root = ET.fromstring(make_slide(r"$\frac{x}{y}$"))
+        body = root.find(".//p:txBody", NS)
+        body.insert(1, ET.Element(math.a("p")))
+        props = root.find(".//a:pPr", NS)
+        for index, tag in enumerate(("spcBef", "spcAft")):
+            spacing = ET.Element(math.a(tag))
+            ET.SubElement(spacing, math.a("spcPct"), val="200000")
+            props.insert(index, spacing)
+        data, _ = math.convert_slide(ET.tostring(root), 1, STYLE, {})
+        pct = ET.fromstring(data).xpath(".//mc:Choice//a:spcPct/@val", namespaces=NS)
+        self.assertEqual(pct, ["200000", "200000"])
+
     def test_bold_defaults_preserve_math(self) -> None:
         root = converted(r"结果为 $\frac{1}{2}$")
         set_text_bold(root, True)

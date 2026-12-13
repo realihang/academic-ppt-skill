@@ -220,6 +220,9 @@ class Parser:
             rgb = self.color()
             return ("col", rgb, self.argument())
         if name in IGNORED:
+            # A dot immediately following a delimiter command is invisible.
+            if name in ("left", "right") and self.peek() == ".":
+                self.next()
             return ("grp", [])
         if name in FUNCTIONS:
             return ("txt", name, "p")
@@ -726,9 +729,16 @@ def tree_extent(nodes: list | None, inline: bool = False) -> tuple[float, float]
     return ascent, descent
 
 
-def spacing_points(ppr: ET._Element, tag: str) -> float:
-    node = ppr.find(f"a:{tag}/a:spcPts", NS)
-    return int(node.get("val")) / 100 if node is not None else 0.0
+def spacing_points(ppr: ET._Element, tag: str, size_pt: float) -> float:
+    points = ppr.find(f"a:{tag}/a:spcPts", NS)
+    if points is not None:
+        return int(points.get("val")) / 100
+    percent = ppr.find(f"a:{tag}/a:spcPct", NS)
+    if percent is None:
+        return 0.0
+    value = percent.get("val", "0")
+    ratio = float(value[:-1]) / 100 if value.endswith("%") else int(value) / 100000
+    return size_pt * ratio
 
 
 def set_spacing(ppr: ET._Element, tag: str, points: float) -> None:
@@ -778,7 +788,16 @@ class SlideConverter:
 
     def convert(self, choice: ET._Element, fallback: ET._Element) -> None:
         name = self.shape_name(choice)
+        # Replacing earlier runs must not turn a later inline equation into display math.
+        standalone = set()
         for paragraph in choice.iter(a("p")):
+            visible = [
+                child for child in paragraph
+                if child.tag in (a("br"), f"{{{A14}}}m", a("fld"))
+                or (child.tag == a("r") and (child.findtext(a("t")) or "").strip())
+            ]
+            if len(visible) == 1:
+                standalone.add(visible[0])
             split = split_formula(paragraph)
             if split is not None:
                 self.errors.append(
@@ -802,10 +821,11 @@ class SlideConverter:
             except ValueError as error:
                 self.errors.append(f"第{self.slide}页 {name}: {text!r}: {error}")
                 continue
-            others = [r for r in paragraph if r is not run and r.tag in (a("r"), a("fld"))
-                      and "".join(r.xpath(".//a:t/text()", namespaces=NS)).strip()]
-            display = (len(parts) == 1 or all(not v.strip() for is_m, v in parts if not is_m)) \
-                and sum(1 for is_m, _ in parts if is_m) == 1 and not others
+            display = (
+                run in standalone
+                and all(not value.strip() for is_math, value in parts if not is_math)
+                and sum(is_math for is_math, _ in parts) == 1
+            )
             size = self.size(run, paragraph)
             self.replace_choice(run, paragraph, parts, trees, display, size)
             self.replace_fallback(twin, parts, trees)
@@ -834,6 +854,10 @@ class SlideConverter:
             if is_math:
                 style = dict(self.style, size=size)
                 element = equation(tree, style, fill, display, align)
+                links = run.xpath("a:rPr/a:hlinkClick | a:rPr/a:hlinkMouseOver", namespaces=NS)
+                if links:
+                    for props in element.findall(".//m:r/a:rPr", NS):
+                        props.extend(copy.deepcopy(link) for link in links)
                 self.math_trees[element] = tree
                 new.append(element)
                 self.count += 1
@@ -917,7 +941,7 @@ class SlideConverter:
                         props.set("tIns", str(int(need * EMU_PER_PT)))
                         added["top_inset"] = need
                 continue
-            if need > spacing_points(ppr, tag):
+            if need > spacing_points(ppr, tag, size_pt):
                 set_spacing(ppr, tag, need)
                 added[tag] = need
         if added:
@@ -963,8 +987,8 @@ class SlideConverter:
             needed += lines * factor * size_pt
             last = index == len(paragraphs) - 1
             if ppr is not None:
-                needed += spacing_points(ppr, "spcBef") if index else 0
-                needed += 0 if last else spacing_points(ppr, "spcAft")
+                needed += spacing_points(ppr, "spcBef", size_pt) if index else 0
+                needed += 0 if last else spacing_points(ppr, "spcAft", size_pt)
             if last:
                 needed += overflow[1]  # a tall last line hangs below its line box
         if needed > available + inset / EMU_PER_PT * 0.75 + 2:
