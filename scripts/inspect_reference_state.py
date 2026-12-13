@@ -180,6 +180,16 @@ def inspect_catalog(path: Path, records: dict | None = None) -> dict:
                 "processed_suggestion_ids": sorted(processed),
                 "pending_feedback_cleanup_ids": sorted(processed)}
 
+def logo_state(skill_root: Path) -> dict:
+    """Registered school/lab logos and files waiting in the private logo inbox."""
+    folder = skill_root / ".local/logos"
+    manifest = folder / "logos.json"
+    logos = json.loads(manifest.read_text(encoding="utf-8")).get("logos", []) if manifest.exists() else []
+    inbox = folder / "inbox"
+    waiting = sorted(p.name for p in inbox.iterdir() if p.is_file() and not p.name.startswith(".")) if inbox.is_dir() else []
+    return {"registered_roles": [item.get("role") for item in logos], "inbox_waiting": waiting}
+
+
 def inspect_state(skill_root: Path, working_copy: Path | None = None) -> dict:
     """Choose the edited catalog while protecting independently changed copies."""
     config_path = skill_root / ".local/resource-paths.json"
@@ -197,6 +207,7 @@ def inspect_state(skill_root: Path, working_copy: Path | None = None) -> dict:
               "working_copy_missing": bool(working and not working.exists()),
               "memory_path": str(skill_root / ".local/Memory.pptx")}
     result.update(inspect_catalog(selected, read_history(skill_root)["records"]))
+    result["logos"] = logo_state(skill_root)
     result["ready_for_use"] = not (conflict or result["needs_sync"] or result["needs_reconciliation"] or result["pending_pages"])
     return result
 

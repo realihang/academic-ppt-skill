@@ -59,7 +59,8 @@ Codex 会根据当前环境处理下载、目录和必要检查。若仓库访�
 | --- | --- |
 | 能加载本地技能的 Codex 环境 | 读取 `SKILL.md`，按规则完成制作任务 |
 | 当前环境中的演示文稿制作与渲染能力 | 创建、编辑和预览 PPTX；通常与环境自带的 Presentations 能力配合 |
-| Python 3.10 或以上、`lxml` | 运行本仓库的复制、页码、动效和交付整理脚本 |
+| Python 3.10 或以上、`lxml` | 运行本仓库的复制、页码、动效、公式和交付整理脚本 |
+| `Pillow`，登记logo时需要 | 从图片或旧PPT中提取、裁切学校与实验室标识 |
 | 微软雅黑、Arial | 保持模板中的中英文字体与排版效果 |
 | 可用的图像生成能力，按需准备 | 生成难以手绘的局部元素或概念示意素材 |
 | 桌面 PowerPoint，建议用于最终验收 | 核对打开首页、备注及放映中的动画、点击和跳转 |
@@ -170,7 +171,7 @@ python scripts/inspect_reference_state.py
 3. **选择版式与元素。** 逐页确定要传达的信息，再选择正文版式、图文结构、流程、表格或关系图。
 4. **制作页面。** 保留理解研究所需的条件、指标、单位、比较口径和来源，使用原图及原生元素组织表达。
 5. **补齐讲稿与讲解顺序。** 在备注中说明原图阅读顺序、数字含义、证据边界、过渡和必要点击提示。
-6. **校准并验收。** 整理页码、字重和占位框，渲染检查；有 PowerPoint 时，再核对普通视图首页及实际放映效果。
+6. **校准并验收。** 整理页码、字重和占位框，按需加入已登记的学校与实验室标识，把 `$...$` 公式转为原生公式，再渲染检查；有 PowerPoint 时，再核对普通视图首页及实际放映效果。
 
 交付内容通常包括可编辑的 `.pptx`、逐页中文讲稿，以及每份新制作或重新制作汇报中额外的1页隐藏创新对照。对页数、时长和验收范围，应在交付时分别说明。
 
@@ -335,6 +336,8 @@ Memory采用可编辑的 `.local/Memory.pptx`。只有针对具体创新样式�
 | `apply_presenter_effects.py` | 为明确命名的对象设置分组点击淡入 | `reveal-N-说明` 表示第N组；已有动画的覆盖需显式指定 |
 | `refresh_page_numbers.py` | 刷新原生当前页字段与总页数 | 包含隐藏页，同时应用共享的交付默认设置 |
 | `finalize_presentation.py` | 交付前统一整理页码、默认字重、无用正文框和打开视图 | 完成后仍需渲染及实际放映检查 |
+| `brand_logos.py` | 登记学校、实验室标识，并加入封面与目录栏 | 标识存于 `.local/logos`；只用空白处，不移动原有元素 |
+| `apply_native_math.py` | 把文字中的 `$...$` LaTeX转为PowerPoint原生公式 | 最后运行；报告行尾拆分、宽度和高度提示，需在PowerPoint或WPS中核对 |
 
 **1. 检查参考库**
 
@@ -378,6 +381,32 @@ python scripts/finalize_presentation.py --source work/draft.pptx --output work/f
 
 脚本要求使用新的输出文件名。文件级设置 `lastView="sldView"` 控制普通打开视图；保存前还要选中第1张幻灯片，可以使用PowerPoint时重新打开确认。
 
+**5. 加入学校与实验室标识（可选）**
+
+把logo图片或含logo的旧PPT发给Codex，或放入 `.local/logos/inbox/`。从旧PPT提取候选并确认后登记：
+
+```bash
+python scripts/brand_logos.py find --source old.pptx --out-dir work/logo-candidates
+python scripts/brand_logos.py register --role school --image work/logo-candidates/candidate-01.png --name 学校名称
+python scripts/brand_logos.py register --role lab --image lab-logo.png --name 实验室名称
+python scripts/brand_logos.py apply --source work/final.pptx --output work/final-logo.pptx
+```
+
+`register` 会生成白底和深色底使用的版本，并在可能时另存可单独使用的圆形或方形徽标。`apply` 把完整标识放在封面最下一行文字两侧的空白处，在目录栏页码左侧放白色徽标；正文页保持不变。放置规则见 [公式与机构标识](references/formula-and-logo-guide.md)。
+
+**6. 转为原生公式**
+
+页面文字中的公式写成 `$...$` 的LaTeX，需要单独成行的公式独占一段。最后执行：
+
+```bash
+python scripts/apply_native_math.py --source work/final-logo.pptx --output work/final-math.pptx --macros paper/math_commands.tex
+```
+
+- 在 macOS 上只用 WPS 放映时，加 `--math-font "STIX Two Math"`。
+- `--macros` 接受JSON，或含 `\newcommand` 的 `.tex`、`.sty` 文件。
+- 输出中的 `layout_checks` 列出可能在行尾拆开、超宽或超高的位置，`spacing_added` 记录为分式等高公式增加的间距。
+- LibreOffice 只显示兼容文本，公式排版要在 PowerPoint 或 WPS 中导出PDF检查。
+
 ## 目录与本机数据
 
 ```text
@@ -391,11 +420,11 @@ academic_ppt/
 ├── asset/                      # 本README使用的插图
 ├── assets/                     # 原生PPT母版、元素库与模板预览
 ├── references/                 # 设计规范、分类索引与维护指南
-├── scripts/                    # 检查、复制、动效、页码与交付脚本
-└── .local/                     # 使用过程中产生的本机设置与记录
+├── scripts/                    # 检查、复制、动效、页码、标识、公式与交付脚本
+└── .local/                     # 使用过程中产生的本机设置、记录与机构标识
 ```
 
-共享资源使用通用占位文字、原生形状和可复用示例。本机Memory、待评信息、汇报人设置、编辑副本登记和建议处理记录存放在 `.local/`，由Git忽略。研究正文、实验数据、论文原图和讲稿，按本次汇报用途管理。
+共享资源使用通用占位文字、原生形状和可复用示例。本机Memory、待评信息、汇报人设置、编辑副本登记、建议处理记录和学校、实验室标识存放在 `.local/`，由Git忽略。研究正文、实验数据、论文原图和讲稿，按本次汇报用途管理。
 
 分享模板或提交修改前，按 [脱敏与打包指南](references/privacy-guide.md) 检查普通页、隐藏页、备注、母版、属性及包内资源。README插图位于 `asset/`，采用仓库内的相对路径引用。
 
@@ -420,6 +449,14 @@ academic_ppt/
 ### 运行脚本提示缺少lxml
 
 在运行脚本所用的同一个Python环境执行 `python -m pip install -r requirements.txt`。若同时安装了多个Python环境，先确认解释器与依赖安装位置一致。
+
+### 公式在LibreOffice里显示为普通文字
+
+每个公式同时保存原生公式和兼容文本。PowerPoint、WPS 显示原生公式；LibreOffice 不支持这类公式，只显示上下标形式的兼容文本。排版请在 PowerPoint 或 WPS 中检查。
+
+### 学校或实验室logo放在哪里
+
+只放封面和目录栏，正文页默认不加。封面上放在最下一行文字两侧的空白角，不移动原有元素；空间不足时自动缩小或改放到最上一行两侧，仍不合适时会给出提示。全彩logo不会自动生成反白版，需要用于深色底时，请提供官方反白版。
 
 ### 是否可以只下载模板使用
 
