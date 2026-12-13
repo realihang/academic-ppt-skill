@@ -16,12 +16,18 @@ import posixpath
 import shutil
 import unicodedata
 import zipfile
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from lxml import etree as ET
+
+if __package__:
+    from .apply_native_math import SizeLookup, placeholder_sizes
+else:
+    from apply_native_math import SizeLookup, placeholder_sizes
 
 if TYPE_CHECKING:
     from PIL.Image import Image
@@ -94,11 +100,25 @@ def remove_flat_background(image: Image) -> tuple[Image, bool]:
     mean = tuple(sum(c[i] for c in border) / len(border) for i in range(3))
     if max(math.dist(c, mean) for c in border) > 40:
         return rgba, False
-    data = []
-    for r, g, b, _ in pixels_of(rgba):
+    # Only the background connected to a border may be made transparent.
+    # White details enclosed by a coloured crest are part of the artwork.
+    pending = deque((x, y) for x in range(width) for y in (0, height - 1))
+    pending.extend((x, y) for y in range(height) for x in (0, width - 1))
+    visited = bytearray(width * height)
+    while pending:
+        x, y = pending.popleft()
+        index = y * width + x
+        if visited[index]:
+            continue
+        visited[index] = 1
+        r, g, b, _ = pixels[x, y]
         distance = math.dist((r, g, b), mean)
-        data.append((r, g, b, int(max(0.0, min(1.0, (distance - 12) / 40)) * 255)))
-    rgba.putdata(data)
+        if distance >= 52:
+            continue
+        pixels[x, y] = (r, g, b, int(max(0.0, (distance - 12) / 40) * 255))
+        for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+            if 0 <= nx < width and 0 <= ny < height and not visited[ny * width + nx]:
+                pending.append((nx, ny))
     return rgba, True
 
 
@@ -118,7 +138,9 @@ def analyse(image: Image) -> dict[str, object]:
     luminance = sum(0.2126 * r + 0.7152 * g + 0.0722 * b for r, g, b in visible) / len(visible)
     grey = [c for c in visible if max(c) - min(c) < 40]
     coloured = [c for c in visible if max(c) - min(c) >= 40]
-    if len(grey) >= 0.9 * len(visible):
+    if coloured and any(min(pixel) >= 230 for pixel in grey):
+        monochrome = False
+    elif len(grey) >= 0.9 * len(visible):
         monochrome = True
     elif len(grey) <= 0.1 * len(visible):
         hues = sorted(colorsys.rgb_to_hsv(*(v / 255 for v in c))[0] for c in coloured)
@@ -295,7 +317,9 @@ def filled(shape: ET._Element) -> bool:
             and line.find("a:solidFill", NS) is not None)
 
 
-def text_lines(shape: ET._Element, box: tuple) -> list[tuple[float, float, float, float]]:
+def text_lines(
+    shape: ET._Element, box: Box, inherited: SizeLookup,
+) -> list[Box]:
     """Rough rectangles of each text paragraph, by alignment and anchoring."""
     body = shape.find("p:txBody", NS)
     if body is None:
@@ -310,13 +334,29 @@ def text_lines(shape: ET._Element, box: tuple) -> list[tuple[float, float, float
     anchor = props.get("anchor", "t") if props is not None else "t"
     x, y, w, h = box
     usable = max(0.1, w - left - right)
-    default_size = (body.xpath("a:lstStyle/*/a:defRPr/@sz", namespaces=NS) or ["1800"])[0]
+    placeholder = shape.find("p:nvSpPr/p:nvPr/p:ph", NS)
     default_align = (body.xpath("a:lstStyle/*/@algn", namespaces=NS) or ["l"])[0]
     rows, total = [], 0.0
     for paragraph in body.findall("a:p", NS):
         text = "".join(paragraph.xpath(".//a:t/text()", namespaces=NS))
-        size = float((paragraph.xpath(".//a:rPr/@sz", namespaces=NS) or [default_size])[0]) / 7200
         ppr = paragraph.find("a:pPr", NS)
+        level = int(ppr.get("lvl", "0")) + 1 if ppr is not None else 1
+        local = paragraph.find("a:pPr/a:defRPr", NS)
+        default = local.get("sz") if local is not None else None
+        if not default:
+            default = next(iter(body.xpath(
+                f"a:lstStyle/a:lvl{level}pPr/a:defRPr/@sz", namespaces=NS,
+            )), None)
+        if not default and placeholder is not None:
+            default = inherited(placeholder.get("idx"), placeholder.get("type"), level)
+        sizes = []
+        for run in paragraph.findall("a:r", NS) + paragraph.findall("a:fld", NS):
+            props_run = run.find("a:rPr", NS)
+            size_run = props_run.get("sz") if props_run is not None else None
+            if not size_run and not default and placeholder is not None and text.strip():
+                return [box]
+            sizes.append(float(size_run or default or 1800))
+        size = max(sizes, default=float(default or 1800)) / 7200
         align = ppr.get("algn", default_align) if ppr is not None else default_align
         width = text_em(text) * size
         lines = max(1, math.ceil(width / usable)) if text.strip() else 1
@@ -342,6 +382,7 @@ def text_lines(shape: ET._Element, box: tuple) -> list[tuple[float, float, float
 def occupied(root: ET._Element, data: dict[str, bytes], part: str) -> tuple[list, list]:
     """Rectangles taken by shapes and text, plus the text-line rectangles alone."""
     taken, lines = [], []
+    inherited = placeholder_sizes(data, part)
     tree = root.find("p:cSld/p:spTree", NS)
     for child in tree:
         shape = child
@@ -360,7 +401,7 @@ def occupied(root: ET._Element, data: dict[str, bytes], part: str) -> tuple[list
         if shape.tag != f"{{{P}}}sp" or filled(shape):
             taken.append(box)
         if shape.tag == f"{{{P}}}sp" and not filled(shape):
-            found = text_lines(shape, box)
+            found = text_lines(shape, box, inherited)
             taken.extend(found)
             lines.extend(found)
     return taken, lines

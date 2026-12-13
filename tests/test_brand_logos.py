@@ -116,6 +116,38 @@ class LogoTest(unittest.TestCase):
         self.assertIn(b"logo-sponsor", result[cover])
         self.assertEqual(roles(result, cover), ["lab"])
 
+    def test_long_contents_title_uses_layout_font_size(self) -> None:
+        data = logos.read_package(REFERENCE)
+        cover, contents = logos.slide_order(data)[:2]
+        root = ET.fromstring(data[contents])
+        heading = root.xpath(
+            ".//p:sp[p:nvSpPr/p:nvPr/p:ph[@idx='10']]//a:t", namespaces=NS,
+        )[0]
+        heading.text = "长" * 21
+        data[contents] = logos.xml(root)
+        source, target = self.root / "long.pptx", self.root / "marked.pptx"
+        write_package(source, data)
+        report = logos.apply(source, target, school_logo=self.school)
+        result = logos.read_package(target)
+        layout = logos.related(result, contents, "slideLayout")
+        self.assertEqual(roles(result, cover), ["school"])
+        self.assertEqual(roles(result, layout), [])
+        self.assertEqual(report["skipped"][0]["part"], layout)
+
+    def test_only_border_connected_background_is_removed(self) -> None:
+        from PIL import Image
+
+        crest = Image.new("RGBA", (64, 64), "white")
+        crest.paste("red", (4, 4, 60, 60))
+        crest.paste("white", (28, 28, 36, 36))
+        clean, removed = logos.remove_flat_background(crest)
+        self.assertTrue(removed)
+        self.assertEqual(clean.getpixel((0, 0))[3], 0)
+        self.assertEqual(clean.getpixel((30, 30)), (255, 255, 255, 255))
+        crest.save(self.school)
+        brand = logos.prepare("school", self.school, "School")
+        self.assertIsNone(brand.dark_mark)
+
     def test_body_only_section_stays_unchanged(self) -> None:
         data = logos.read_package(REFERENCE)
         root = ET.fromstring(data["ppt/presentation.xml"])
