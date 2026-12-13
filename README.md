@@ -461,6 +461,8 @@ academic_ppt/
 
 ## 贡献与许可
 
+感谢 [@tianyouzhao789](https://github.com/tianyouzhao789) 在 [PR #1](https://github.com/realihang/academic-ppt-skill/pull/1) 中贡献 PowerPoint 原生可编辑公式转换、公式排版检查，以及学校和实验室标识的图片处理与排版功能。
+
 欢迎通过 [Issues](https://github.com/realihang/academic-ppt-skill/issues) 提出问题、排版建议或可复现的使用案例，也欢迎提交 [Pull Request](https://github.com/realihang/academic-ppt-skill/pulls)。
 
 提交改进时，请说明适用场景、具体改动及验证方式：
