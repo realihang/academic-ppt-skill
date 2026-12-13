@@ -174,7 +174,7 @@ def run_properties(parent: ET._Element, tag: str, color: str) -> ET._Element:
 
 
 def number_shape(shape_id: int, width: int, current: int,
-                 total: int, color: str, identity: str) -> ET._Element:
+                 total: int, color: str, identity: str, *, native: bool = True) -> ET._Element:
     """Make an editable native slide-number field and a total-count suffix."""
     shape = ET.Element(f'{{{P}}}sp')
     nv = ET.SubElement(shape, f'{{{P}}}nvSpPr')
@@ -195,7 +195,14 @@ def number_shape(shape_id: int, width: int, current: int,
     paragraph_properties(ET.SubElement(style, f'{{{A}}}defPPr'))
     para = ET.SubElement(body, f'{{{A}}}p')
     paragraph_properties(ET.SubElement(para, f'{{{A}}}pPr', algn='r', marL='0', marR='0', indent='0'))
-    field = ET.SubElement(para, f'{{{A}}}fld', id='{' + str(uuid5(NAMESPACE_URL, identity)).upper() + '}', type='slidenum')
+    if native:
+        field = ET.SubElement(
+            para, f'{{{A}}}fld', type='slidenum',
+            id='{' + str(uuid5(NAMESPACE_URL, identity)).upper() + '}',
+        )
+    else:
+        # A native field counts hidden slides in the middle of older decks.
+        field = ET.SubElement(para, f'{{{A}}}r')
     run_properties(field, 'rPr', color)
     ET.SubElement(field, f'{{{A}}}t').text = str(current)
     run = ET.SubElement(para, f'{{{A}}}r')
@@ -215,6 +222,12 @@ def apply_page_numbers(data: dict[str, bytes]) -> dict[str, object]:
     parts = ordered_slides(data)
     if not parts:
         raise ValueError('PPT没有幻灯片')
+    positions = {part: i for i, part in enumerate(parts, 1)}
+    visible = [
+        part for part in parts
+        if ET.fromstring(data[part]).get('show', '1').lower() not in {'0', 'false', 'off'}
+    ]
+    numbers = {part: i for i, part in enumerate(visible, 1)}
     presentation.set('firstSlideNum', '1')
     data['ppt/presentation.xml'] = xml(presentation)
     theme = {'bg1': WHITE, 'bg2': WHITE, 'tx1': '000000', 'accent1': BLUE}
@@ -251,10 +264,16 @@ def apply_page_numbers(data: dict[str, bytes]) -> dict[str, object]:
                 extent = shape.find('p:spPr/a:xfrm/a:ext', NS)
                 extent.set('cx', str(int(limit - left)))
         shape_id = max((int(node.get('id', '0')) for node in tree.findall('.//p:cNvPr', NS)), default=1) + 1
-        is_slide = name in parts
-        current = parts.index(name) + 1 if is_slide else 1
-        color = page_color(data, name, width, theme)
-        tree.append(number_shape(shape_id, width, current, len(parts), color, name))
+        is_slide = name in positions
+        current = numbers.get(name, 0 if is_slide else 1)
+        if current and visible:
+            color = page_color(data, name, width, theme)
+            tree.append(number_shape(
+                shape_id, width, current, len(visible), color, name,
+                native=not is_slide or positions[name] == current,
+            ))
+            if is_slide:
+                colors[str(current)] = color
         if not is_slide:
             hf = root.find('p:hf', NS)
             if hf is None:
@@ -263,12 +282,11 @@ def apply_page_numbers(data: dict[str, bytes]) -> dict[str, object]:
                 if before is None:
                     before = root.find('p:extLst', NS)
                 root.insert(root.index(before), hf) if before is not None else root.append(hf)
-            hf.set('sldNum', '1')
+            hf.set('sldNum', '1' if visible else '0')
         data[name] = xml(root)
-        if is_slide:
-            colors[str(current)] = color
     return {'slide_count': len(parts), 'font': 'Arial', 'font_size_pt': 20,
-            'position': 'top_right', 'colors': colors, 'includes_hidden_slides': True}
+            'position': 'top_right', 'colors': colors, 'includes_hidden_slides': False,
+            'visible_slide_count': len(visible), 'hidden_slide_count': len(parts) - len(visible)}
 
 
 def refresh(source: Path, output: Path) -> dict[str, object]:
