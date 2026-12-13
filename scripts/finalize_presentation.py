@@ -17,7 +17,8 @@ A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PKG = "http://schemas.openxmlformats.org/package/2006/relationships"
 CT = "http://schemas.openxmlformats.org/package/2006/content-types"
-NS = {"p": P, "a": A}
+M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+NS = {"p": P, "a": A, "m": M}
 
 
 def xml(root: ET._Element) -> bytes:
@@ -28,10 +29,14 @@ def xml(root: ET._Element) -> bytes:
 
 
 def set_text_bold(root: ET._Element, bold: bool) -> None:
-    """Set explicit text defaults, including newly typed and field text."""
+    """Set explicit text defaults, including newly typed and field text.
+
+    Native equations keep their own regular weight, as in typeset math.
+    """
     value = "1" if bold else "0"
     for node in root.xpath(
-        ".//a:rPr | .//a:defRPr | .//a:endParaRPr", namespaces=NS
+        ".//a:rPr[not(ancestor::m:oMath)] | .//a:defRPr | .//a:endParaRPr",
+        namespaces=NS,
     ):
         node.set("b", value)
     for run in root.xpath(".//a:r | .//a:fld | .//a:br", namespaces=NS):
