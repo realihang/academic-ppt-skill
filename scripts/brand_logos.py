@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Place only the school/lab images supplied for this presentation.
+"""Place school and lab images on a recognized cover only.
 
 Based on the image and layout routines contributed in PR #1 by tianyouzhao789.
-No image registry, history or default institution is consulted.
+Only the separate save command may persist a user-approved default.
 """
 
 from __future__ import annotations
@@ -12,6 +12,8 @@ import hashlib
 import io
 import json
 import math
+import os
+import tempfile
 import posixpath
 import shutil
 import unicodedata
@@ -63,8 +65,6 @@ class Brand:
     role: str
     name: str
     full: Picture
-    light_mark: Picture | None
-    dark_mark: Picture | None
 
 
 def load_rgba(source: Path) -> Image:
@@ -164,32 +164,6 @@ def tinted(image: Image, rgb: tuple[int, int, int], light_source: bool) -> Image
     return result
 
 
-def leading_mark(image: Image) -> Image | None:
-    """Return the round or square mark at the left of a wide logo, if it stands apart."""
-    width, height = image.size
-    if width / height <= 1.6:
-        return image
-    scale = min(1.0, 800 / width)
-    alpha = image.getchannel("A").resize((max(1, int(width * scale)), max(1, int(height * scale))))
-    w, h = alpha.size
-    values = list(pixels_of(alpha))
-    filled = [any(values[y * w + x] > 8 for y in range(h)) for x in range(w)]
-    gap_needed = max(2, int(w * 0.01))
-    x = int(h * 0.9)
-    while x < w:
-        if not filled[x]:
-            run = x
-            while run < w and not filled[run]:
-                run += 1
-            if run - x >= gap_needed and run < w:
-                mark = trim(image.crop((0, 0, int(x / scale), height)))
-                ratio = mark.width / mark.height
-                return mark if 0.6 <= ratio <= 1.6 else None
-            x = run
-        x += 1
-    return None
-
-
 def png(image: Image) -> Picture:
     stream = io.BytesIO()
     image.save(stream, format="PNG")
@@ -197,28 +171,16 @@ def png(image: Image) -> Picture:
 
 
 def prepare(role: str, source: Path, name: str) -> Brand:
-    """Prepare transparent, full and emblem variants in memory for one run."""
+    """Prepare a full logo for the cover."""
     original = load_rgba(source)
     cleaned, removed = remove_flat_background(original)
     if removed and cleaned.getchannel("A").getextrema()[1] <= 128:
         cleaned = original
     image = trim(cleaned)
     info = analyse(image)
-    light = image
-    dark = None
-    if info["monochrome"]:
-        if info["tone"] == "light":
-            light = tinted(image, BLUE, True)
-            dark = image
-        else:
-            dark = tinted(image, (255, 255, 255), False)
-    light_mark = leading_mark(light)
-    dark_mark = leading_mark(dark) if dark is not None else None
-    return Brand(
-        role, name or ROLES[role], png(light),
-        png(light_mark) if light_mark is not None else None,
-        png(dark_mark) if dark_mark is not None else None,
-    )
+    if info["monochrome"] and info["tone"] == "light":
+        image = tinted(image, BLUE, True)
+    return Brand(role, name or ROLES[role], png(image))
 
 
 def read_package(path: Path) -> Package:
@@ -464,55 +426,8 @@ def cover_box(
     return None
 
 
-def header_slot(
-    root: ET._Element, data: Package, part: str, slides: list[str], brand: Brand,
-) -> tuple[Picture, Box] | None:
-    """Use a separate slot per role and check the occupied header on every linked slide."""
-    width, height = (raw / EMU for raw in slide_size(data))
-    tree = root.find("p:cSld/p:spTree", NS)
-    for band in tree.findall("p:sp", NS):
-        if band.find("p:nvSpPr/p:nvPr/p:ph", NS) is not None:
-            continue
-        box = box_of(band, data, part)
-        fill = band.find("p:spPr/a:solidFill/a:srgbClr", NS)
-        if (box and fill is not None and box[1] <= 0.02 * height
-                and box[2] >= 0.9 * width and 0 < box[3] <= 0.25 * height):
-            break
-    else:
-        return None
-    rgb = bytes.fromhex(fill.get("val"))
-    dark = sum(v * c for v, c in zip(rgb, (0.2126, 0.7152, 0.0722))) < 140
-    picture = brand.dark_mark if dark else brand.light_mark
-    if picture is None:
-        return None
-    h = box[3] * 0.48
-    w = h * picture.aspect
-    # Keep the page number clear even when only one of the two roles is supplied.
-    right = width - 1.96 - ((1.6 * h + 0.18) if brand.role == "school" else 0)
-    slot = (right - w, box[1] + (box[3] - h) / 2, w, h)
-    if slot[0] < box[0] or right > box[0] + box[2]:
-        return None
-    for item in tree:
-        if item is band or item.find(".//p:nvPr/p:ph", NS) is not None:
-            continue
-        taken = box_of(item, data, part)
-        if taken and intersects(slot, taken):
-            return None
-    for slide in slides:
-        taken, _ = occupied(ET.fromstring(data[slide]), data, slide)
-        if any(intersects(slot, item) for item in taken):
-            return None
-    return picture, slot
-
-
-def intersects(rect: Box, other: Box) -> bool:
-    x, y, w, h = rect
-    ox, oy, ow, oh = other
-    return x < ox + ow + 0.1 and ox < x + w + 0.1 and y < oy + oh and oy < y + h
-
-
 def put_picture(
-    data: Package, part: str, brand: Brand, slides: list[str] | None, stale: set[str],
+    data: Package, part: str, brand: Brand, stale: set[str],
 ) -> Box | None:
     """Replace only marked pictures for this role. Leave original parts intact on skips."""
     root = ET.fromstring(data[part])
@@ -532,16 +447,10 @@ def put_picture(
         old_shape_id = meta.get("id")
         old_ids.add(blip.get(f"{{{R}}}embed", ""))
         tree.remove(pic)
-    if slides is None:
-        picture = brand.full
-        rect = cover_box(root, data, part, brand)
-        if rect is None:
-            return None
-    else:
-        result = header_slot(root, data, part, slides, brand)
-        if not result:
-            return None
-        picture, rect = result
+    picture = brand.full
+    rect = cover_box(root, data, part, brand)
+    if rect is None:
+        return None
 
     relations = rels_name(part)
     rels = (ET.fromstring(data[relations]) if relations in data
@@ -631,29 +540,18 @@ def apply(
     if brands:
         data = read_package(source)
         order = slide_order(data)
-        targets: dict[str, list[str] | None] = {}
-        if order and is_cover(data, order[0]):
-            targets[order[0]] = None
-        else:
-            skipped.append({"where": "cover", "reason": "未识别到封面，保留原首页"})
-        layouts: dict[str, list[str]] = {}
-        for slide in order:
-            layout = related(data, slide, "slideLayout")
-            if layout and layout in data:
-                layouts.setdefault(layout, []).append(slide)
-        for layout, slides in layouts.items():
-            canvas = ET.fromstring(data[layout]).find("p:cSld", NS)
-            if canvas is not None and canvas.get("name", "").strip() == "目录":
-                targets[layout] = slides
         stale: set[str] = set()
-        for part, slides in targets.items():
+        if order and is_cover(data, order[0]):
+            part = order[0]
             for brand in brands:
-                rect = put_picture(data, part, brand, slides, stale)
+                rect = put_picture(data, part, brand, stale)
                 detail = {"part": part, "role": brand.role}
                 if rect:
                     placed.append(dict(detail, rect_in=[round(v, 2) for v in rect]))
                 else:
-                    skipped.append(dict(detail, reason="空间不足或没有适配该底色的徽标"))
+                    skipped.append(dict(detail, reason="封面空间不足"))
+        else:
+            skipped.append({"where": "cover", "reason": "未识别到封面，保留原首页"})
         if placed:
             save_package(data, stale, output)
     if not placed:
@@ -662,20 +560,88 @@ def apply(
     return {"output": str(output), "placed": placed, "skipped": skipped}
 
 
+DEFAULT_DIR = Path.home() / ".academic-ppt" / "logos"
+
+
+def default_path(role: str) -> Path:
+    if role not in ROLES:
+        raise ValueError("未知标识类型")
+    path = DEFAULT_DIR / f"{role}.png"
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("默认标识路径异常")
+    return path
+
+
+def revision(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def save_default(role: str, source: Path, replace_if: str | None = None) -> str:
+    """Only call after consent. Require the previously confirmed revision to replace."""
+    path = default_path(role)
+    image = load_rgba(source)
+    if image.getchannel("A").getextrema()[1] <= 8:
+        raise ValueError("标识完全透明")
+    image.info.clear()
+    payload = png(image).data
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = path.with_suffix(".lock")
+    lock.touch(exist_ok=False)
+    try:
+        if revision(path) != replace_if:
+            raise ValueError("默认标识已存在或发生变化，请重新确认是否替换")
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+            staged = Path(temp.name)
+        try:
+            staged.write_bytes(payload)
+            os.replace(staged, path)
+        finally:
+            staged.unlink(missing_ok=True)
+    finally:
+        lock.unlink()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def selected_logo(role: str, supplied: Path | None, disabled: bool) -> Path | None:
+    if supplied is not None or disabled:
+        return supplied
+    saved = default_path(role)
+    return saved if saved.is_file() else None
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="仅使用本次提供的学校或实验室标识")
-    parser.add_argument("command", choices=["apply"])
-    parser.add_argument("--source", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser = argparse.ArgumentParser(description="仅在封面添加学校或实验室标识")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("status", help="查看默认图片的版本，空值表示尚未保存")
+    save = commands.add_parser("save", help="仅在用户明确同意后保存")
+    save.add_argument("role", choices=ROLES)
+    save.add_argument("image", type=Path)
+    save.add_argument("--replace-if", help="用户另行确认替换后传入原版本 SHA256")
+    place = commands.add_parser("apply")
+    place.add_argument("--source", type=Path, required=True)
+    place.add_argument("--output", type=Path, required=True)
+    place.add_argument("--no-defaults", action="store_true")
     for role, label in ROLES.items():
-        parser.add_argument(f"--{role}-logo", type=Path, help=f"本次提供的{label}图片")
-        parser.add_argument(f"--{role}-name", default="", help=f"{label}图片的替代文字")
+        place.add_argument(f"--{role}-logo", type=Path, help=f"本次提供的{label}图片")
+        place.add_argument(f"--{role}-name", default="", help=f"{label}图片的替代文字")
+        place.add_argument(f"--no-{role}-default", action="store_true")
     args = parser.parse_args()
     try:
-        result = apply(
-            args.source, args.output, school_logo=args.school_logo, lab_logo=args.lab_logo,
-            school_name=args.school_name, lab_name=args.lab_name,
-        )
+        if args.command == "status":
+            result = {role: revision(default_path(role)) for role in ROLES}
+        elif args.command == "save":
+            result = {args.role: save_default(args.role, args.image, args.replace_if)}
+        else:
+            result = apply(
+                args.source, args.output,
+                school_logo=selected_logo(
+                    "school", args.school_logo, args.no_defaults or args.no_school_default,
+                ),
+                lab_logo=selected_logo(
+                    "lab", args.lab_logo, args.no_defaults or args.no_lab_default,
+                ),
+                school_name=args.school_name, lab_name=args.lab_name,
+            )
     except (OSError, ValueError, KeyError, zipfile.BadZipFile, ET.XMLSyntaxError) as error:
         parser.exit(1, f"{error}\n")
     print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -74,11 +74,11 @@ class LogoTest(unittest.TestCase):
                     logos.apply(template, target, **options)
                     after = logos.read_package(target)
                     self.assertEqual(roles(after, cover), selected)
-                    self.assertEqual(roles(after, layout), selected)
+                    self.assertEqual(before[layout], after[layout])
                     for name in [contents, *body]:
                         self.assertEqual(before[name], after[name])
                     for name in before:
-                        if name.startswith("ppt/notesSlides/"):
+                        if name.startswith(("ppt/notesSlides/", "ppt/slideLayouts/", "ppt/slideMasters/")):
                             self.assertEqual(before[name], after[name])
 
     def test_reapply_only_replaces_requested_role(self) -> None:
@@ -87,14 +87,14 @@ class LogoTest(unittest.TestCase):
         logos.apply(first, second, school_logo=self.lab)
         data = logos.read_package(second)
         cover, contents = logos.slide_order(data)[:2]
-        for name in [cover, logos.related(data, contents, "slideLayout")]:
-            self.assertEqual(roles(data, name), ["lab", "school"])
-            root = ET.fromstring(data[name])
-            ids = root.xpath(".//p:cNvPr/@id", namespaces=NS)
-            self.assertEqual(len(ids), len(set(ids)))
-            rels = {rel.get("Id"): rel for rel in logos.relationships(data, name)}
-            for rid in root.xpath(".//a:blip/@r:embed", namespaces=NS):
-                self.assertIn(logos.resolve(name, rels[rid].get("Target")), data)
+        self.assertEqual(roles(data, logos.related(data, contents, "slideLayout")), [])
+        self.assertEqual(roles(data, cover), ["lab", "school"])
+        root = ET.fromstring(data[cover])
+        ids = root.xpath(".//p:cNvPr/@id", namespaces=NS)
+        self.assertEqual(len(ids), len(set(ids)))
+        rels = {rel.get("Id"): rel for rel in logos.relationships(data, cover)}
+        for rid in root.xpath(".//a:blip/@r:embed", namespaces=NS):
+            self.assertIn(logos.resolve(cover, rels[rid].get("Target")), data)
         third = self.root / "c.pptx"
         logos.apply(second, third)
         self.assertEqual(second.read_bytes(), third.read_bytes())
@@ -116,7 +116,7 @@ class LogoTest(unittest.TestCase):
         self.assertIn(b"logo-sponsor", result[cover])
         self.assertEqual(roles(result, cover), ["lab"])
 
-    def test_long_contents_title_uses_layout_font_size(self) -> None:
+    def test_contents_is_not_a_target(self) -> None:
         data = logos.read_package(REFERENCE)
         cover, contents = logos.slide_order(data)[:2]
         root = ET.fromstring(data[contents])
@@ -132,7 +132,7 @@ class LogoTest(unittest.TestCase):
         layout = logos.related(result, contents, "slideLayout")
         self.assertEqual(roles(result, cover), ["school"])
         self.assertEqual(roles(result, layout), [])
-        self.assertEqual(report["skipped"][0]["part"], layout)
+        self.assertEqual(report["skipped"], [])
 
     def test_only_border_connected_background_is_removed(self) -> None:
         from PIL import Image
@@ -146,7 +146,34 @@ class LogoTest(unittest.TestCase):
         self.assertEqual(clean.getpixel((30, 30)), (255, 255, 255, 255))
         crest.save(self.school)
         brand = logos.prepare("school", self.school, "School")
-        self.assertIsNone(brand.dark_mark)
+        self.assertTrue(brand.full.data.startswith(b"\x89PNG"))
+
+    def test_defaults_and_temporary_override(self) -> None:
+        with patch.object(logos, "DEFAULT_DIR", self.root / "defaults"):
+            self.assertIsNone(logos.selected_logo("school", None, False))
+            self.assertFalse(logos.DEFAULT_DIR.exists())
+            original = logos.save_default("school", self.school)
+            saved = logos.default_path("school")
+            self.assertEqual(logos.selected_logo("school", None, False), saved)
+            self.assertIsNone(logos.selected_logo("lab", None, False))
+            self.assertIsNone(logos.selected_logo("school", None, True))
+            self.assertEqual(logos.selected_logo("school", self.lab, False), self.lab)
+            self.assertEqual(logos.revision(saved), original)
+
+    def test_replace_requires_current_revision_and_valid_image(self) -> None:
+        with patch.object(logos, "DEFAULT_DIR", self.root / "defaults"):
+            original = logos.save_default("school", self.school)
+            for token in (None, "stale"):
+                with self.assertRaises(ValueError):
+                    logos.save_default("school", self.lab, token)
+            with self.assertRaises(OSError):
+                logos.save_default("school", REFERENCE, original)
+            self.assertEqual(logos.revision(logos.default_path("school")), original)
+            updated = logos.save_default("school", self.lab, original)
+            self.assertNotEqual(original, updated)
+            self.assertEqual(logos.revision(logos.default_path("school")), updated)
+            with self.assertRaises(ValueError):
+                logos.save_default("school", self.school, original)
 
     def test_body_only_section_stays_unchanged(self) -> None:
         data = logos.read_package(REFERENCE)

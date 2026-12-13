@@ -335,7 +335,7 @@ Memory采用可编辑的 `.local/Memory.pptx`。只有针对具体创新样式�
 | `apply_presenter_effects.py` | 为明确命名的对象设置分组点击淡入 | `reveal-N-说明` 表示第N组；已有动画的覆盖需显式指定 |
 | `refresh_page_numbers.py` | 刷新原生当前页字段与总页数 | 包含隐藏页，同时应用共享的交付默认设置 |
 | `finalize_presentation.py` | 交付前统一整理页码、默认字重、无用正文框和打开视图 | 完成后仍需渲染及实际放映检查 |
-| `brand_logos.py apply` | 按本次提供的图片放置学校或实验室标识 | 没有图片时跳过，只有处理图片时需要 Pillow |
+| `brand_logos.py apply` | 仅在封面使用本次图片或已授权的默认标识 | 没有图片时跳过，只有处理图片时需要 Pillow |
 | `apply_native_math.py` | 将 `$...$` 中的 LaTeX 转成可编辑的 PowerPoint 公式 | 交付整理后运行，核对兼容文本与排版提示 |
 
 **1. 检查参考库**
@@ -382,18 +382,25 @@ python scripts/finalize_presentation.py --source work/draft.pptx --output work/f
 
 ### 可选的学校和实验室标识
 
-只使用本次明确提供或指定的图片。未提供时直接跳过，不检查历史目录、不预留空位，也不要求安装 Pillow。已有标识保持原样。
+仅在可识别的封面左下放校徽、右下放实验室标识。根据文字避让，空间不足时检查 `skipped`。不在目录、正文、结束页或母版添加图片。没有封面时保留原首页。不会删除旧稿中已有的图片。
 
-仅在有图片时按需安装 Pillow（`python -m pip install Pillow`）。先完成版式和页码整理，再按以下示例传入图片。只提供其中一项时，省略另一项参数。若还需要转换公式，把输出稿作为公式转换的输入。
+1. 用户提供新图时，分别弹窗询问是否永久保存。选择仅本次、拒绝替换或未获确认时，只给 `apply` 传新图，不写入默认目录。无弹窗能力时在对话中询问。
+2. 用户同意保存后运行 `status`。对应类型为 `null` 时可直接保存。已有记录须再弹窗确认替换，仅在确认后传入刚核对的完整 SHA256。版本变化时重新询问。
+3. 每次生成有封面的演示稿都执行 `apply`。本次图片优先，未指定的类型自动读取本机个人目录 `~/.academic-ppt/logos/school.png` 和 `lab.png`，两者独立。无默认图时静默跳过。仅本次不用默认图可加 `--no-defaults` 或按类型加 `--no-school-default`、`--no-lab-default`。
+4. 保存的是本机 PNG 副本，跨会话需要相同的持久用户目录。不要提交到仓库或写进模板。要取消某项默认设置，可删除对应副本。命令行本身不负责弹窗。
 
 ```bash
-python scripts/brand_logos.py apply --source work/final.pptx --output work/marked.pptx --school-logo school.png --lab-logo lab.png
+# 不同场景的独立命令。lab 与 school 用法相同。
+python scripts/brand_logos.py status
+# 首次确认保存后
+python scripts/brand_logos.py save school school.png
+# 已有默认图且再次确认替换后
+python scripts/brand_logos.py save school new.png --replace-if SHA256
+# 自动读取默认图
+python scripts/brand_logos.py apply --source work/final.pptx --output work/marked.pptx
+# 本次用新校徽，实验室仍按默认设置
+python scripts/brand_logos.py apply --source work/final.pptx --output work/once.pptx --school-logo school.png
 ```
-
-- 封面优先将校徽放在左下方，实验室标识放在右下方。脚本会根据文字位置调整大小和位置。只提供一张图片时，另一侧不添加任何对象。
-- 在名为“目录”的版式上，有合适的独立徽标且空间足够时才放置。单色标识可在深色标题栏使用白色版本。全彩图片不会自动反白。
-- 原生封面模板以 `cover-title` 标识题名。脚本也识别标题幻灯片版式及居中标题占位符。无法确认是封面时，保留原首页。请检查 `skipped` 中的提示并预览输出。
-- 标识图片随本次演示稿保存，不写入通用模板或个人标识库。再次运行只替换脚本为相同角色添加的图片。
 
 ### 将 LaTeX 转为可编辑公式
 
