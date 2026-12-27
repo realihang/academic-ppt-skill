@@ -199,7 +199,10 @@ def apply_delivery_defaults(data: dict[str, bytes]) -> dict[str, object]:
 
 def finalize(source: Path, output: Path) -> dict[str, object]:
     """Write a separate final package, preserving notes and native parts."""
-    from refresh_page_numbers import refresh
+    if __package__:
+        from .refresh_page_numbers import refresh
+    else:
+        from refresh_page_numbers import refresh
 
     return refresh(source, output)
 

@@ -38,6 +38,8 @@ Download the [ZIP archive](https://github.com/realihang/academic-ppt-skill/archi
 git clone https://github.com/realihang/academic-ppt-skill.git academic_ppt
 cd academic_ppt
 python -m pip install -r requirements.txt
+# Optional for school and lab logos
+python -m pip install Pillow
 ```
 
 Once you confirm there are no local uncommitted edits to keep, run `git pull --ff-only` in the repo root to update. If Codex does not pick up the skill right away, verify the path is `academic_ppt/SKILL.md` and start a fresh session.
@@ -164,12 +166,30 @@ You can also jot suggestions into individual text boxes on the "Supplement Templ
 
 ## Helper Scripts
 
-Run these commands from the repository root as needed, writing each step to a new output file. Pass `--aspect-ratio 4:3` to `clone_slides.py` when starting a 4:3 deck.
+Run this read-only check from the repository root. It shows the number of slides in the element library, any pending additions, and whether the installed library and your working copy have conflicting edits.
 
 ```bash
-# Inspect reference library and local copy state
 python scripts/inspect_reference_state.py
+```
 
+```mermaid
+flowchart TD
+    A["Inspect library"] --> B{"Exit code"}
+    B -->|0| C["Start selecting slides"]
+    B -->|1| D["Check the error, files and settings"]
+    B -->|2| E{"Conflicting edits?"}
+    E -->|Yes| F["Back up both copies and compare changes"]
+    E -->|No| G["Check the inbox, pending slides and sync status"]
+    D --> A
+    F --> G
+    G -->|After resolving| A
+```
+
+If `copy_conflict=true`, reconcile the edits using the [library workflow](references/library-workflow.md). Redact local paths, feedback and speaker notes before sharing a report. Keep feedback records in the repository's private `.local/` directory. Use regular files and directories to avoid redirecting local data to shared assets.
+
+After a successful check, run the commands you need, writing each step to a new file. Pass `--aspect-ratio 4:3` to `clone_slides.py` when starting a 4:3 deck.
+
+```bash
 # Clone baseline slides
 python scripts/clone_slides.py --slides 1,2,3,4,5 --output work/draft.pptx
 
@@ -184,6 +204,12 @@ python scripts/refresh_page_numbers.py --source work/edited.pptx --output work/r
 ```
 
 ## Contributing & License
+
+Run the offline tests from the repository root after changing the scripts. Install `Pillow` to include cover logo checks. Tests cover file structure, slide numbers, equations and library checks. Verify playback in PowerPoint separately.
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 Issues, layout ideas, reproducible use cases, and Pull Requests are welcome via [Issues](https://github.com/realihang/academic-ppt-skill/issues) and [Pull Requests](https://github.com/realihang/academic-ppt-skill/pulls).
 

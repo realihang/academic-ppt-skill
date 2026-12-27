@@ -6,12 +6,16 @@ import argparse
 import json
 from pathlib import Path
 import posixpath
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 from lxml import etree as ET
 
-from finalize_presentation import apply_delivery_defaults
-from refresh_page_numbers import apply_page_numbers
+if __package__:
+    from .finalize_presentation import apply_delivery_defaults
+    from .refresh_page_numbers import apply_page_numbers
+else:
+    from finalize_presentation import apply_delivery_defaults
+    from refresh_page_numbers import apply_page_numbers
 
 
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -193,7 +197,7 @@ def main() -> None:
             Path(__file__).resolve().parents[1] / "assets" / filename
         )
         result = clone_slides(reference, args.output, args.slides)
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, BadZipFile, ET.XMLSyntaxError) as error:
         parser.exit(1, f"{error}\n")
     print(json.dumps(result, ensure_ascii=False))
 
