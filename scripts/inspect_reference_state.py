@@ -62,12 +62,18 @@ def feedback_item(text: str, page: int, part: str, source: str,
             "shape_name": prop.get("name") if prop is not None else None}
 
 
-def history_path(skill_root: Path) -> Path:
-    """Keep raw feedback and its processing receipts inside the local-only folder."""
-    path = skill_root / ".local/suggestion-history.json"
-    if not path.resolve().is_relative_to(skill_root.resolve()):
-        raise ValueError("建议记录必须位于本技能的.local目录")
+def local_file(skill_root: Path, name: str) -> Path:
+    """Keep private state in the ignored directory, even with linked folders."""
+    folder = skill_root.resolve() / ".local"
+    path = folder / name
+    if path.parent != folder or path.resolve() != path:
+        raise ValueError("本机记录必须直接保存在本技能的 .local 目录")
     return path
+
+
+def history_path(skill_root: Path) -> Path:
+    """Return the private feedback log location."""
+    return local_file(skill_root, "suggestion-history.json")
 
 
 def read_history(skill_root: Path) -> dict:
@@ -80,18 +86,34 @@ def read_history(skill_root: Path) -> dict:
         raise ValueError("建议记录格式无效，请检查本机记录后再处理")
     return data
 
+
 def sha256(path: Path) -> str:
-    """Return a content digest without changing the source."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    """Hash large reference files without buffering the entire deck."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 
 def relationship_map(archive: ZipFile, owner: str) -> dict[str, tuple[str, str]]:
     """Resolve internal part relationships, ignoring external links."""
     owner_path = PurePosixPath(owner)
     part = str(owner_path.parent / "_rels" / (owner_path.name + ".rels"))
-    if part not in archive.namelist():
+    try:
+        payload = archive.read(part)
+    except KeyError:
         return {}
-    rels = E.fromstring(archive.read(part))
-    return {rel.get("Id", ""): (posixpath.normpath(posixpath.join(str(owner_path.parent), rel.get("Target", ""))), rel.get("Type", "")) for rel in rels if rel.get("TargetMode") != "External"}
+    result = {}
+    for rel in E.fromstring(payload):
+        if rel.get("TargetMode") == "External":
+            continue
+        target = posixpath.join(str(owner_path.parent), rel.get("Target", ""))
+        # An absolute OPC target is rooted in the package, not the filesystem.
+        member = posixpath.normpath(target).lstrip("/")
+        result[rel.get("Id", "")] = (member, rel.get("Type", ""))
+    return result
+
 
 def inspect_catalog(path: Path, records: dict | None = None) -> dict:
     """Find pasted objects and appended slides at the maintained supplement marker."""
@@ -103,9 +125,12 @@ def inspect_catalog(path: Path, records: dict | None = None) -> dict:
             part = relationships[item.get(f"{{{R}}}id")][0]
             slides.append((part, E.fromstring(archive.read(part))))
         markers = []
-        for index, (_, slide) in enumerate(slides, 1):
+        for index, (part, slide) in enumerate(slides, 1):
+            content = slide.find("p:cSld", N)
+            if content is None or content.find("p:spTree", N) is None:
+                raise ValueError(f"幻灯片缺少内容或对象列表：{part}")
             names = [node.get("name", "") for node in slide.findall(".//p:cNvPr", N)]
-            if "supplement-inbox-start" in names or slide.find("p:cSld", N).get("name") == "补充模板放置区":
+            if "supplement-inbox-start" in names or content.get("name") == "补充模板放置区":
                 markers.append(index)
         if len(markers) != 1:
             return {"slide_count": len(slides), "inbox_marker_count": len(markers), "pending_pages": [], "needs_reconciliation": True}
@@ -180,24 +205,57 @@ def inspect_catalog(path: Path, records: dict | None = None) -> dict:
                 "processed_suggestion_ids": sorted(processed),
                 "pending_feedback_cleanup_ids": sorted(processed)}
 
+
+def read_config(skill_root: Path) -> dict[str, str]:
+    """Validate the optional local catalog settings before selecting a copy."""
+    path = local_file(skill_root, "resource-paths.json")
+    if not path.exists():
+        return {}
+    config = json.loads(path.read_text(encoding="utf-8"))
+    keys = ("catalog_working_copy", "last_synced_catalog_sha256")
+    if not isinstance(config, dict) or any(
+        config.get(key) is not None and not isinstance(config[key], str)
+        for key in keys
+    ):
+        raise ValueError("请检查 .local/resource-paths.json 中的副本路径与版本")
+    return {key: config[key] for key in keys if config.get(key)}
+
+
 def inspect_state(skill_root: Path, working_copy: Path | None = None) -> dict:
     """Choose the edited catalog while protecting independently changed copies."""
-    config_path = skill_root / ".local/resource-paths.json"
-    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+    config = read_config(skill_root)
     installed = skill_root / "assets/element-reference.pptx"
-    working = working_copy or (Path(config["catalog_working_copy"]) if config.get("catalog_working_copy") else None)
+    working = working_copy
+    if working is None and config.get("catalog_working_copy"):
+        working = Path(config["catalog_working_copy"])
     installed_digest = sha256(installed)
     working_digest = sha256(working) if working and working.exists() else None
     baseline = config.get("last_synced_catalog_sha256", installed_digest)
-    installed_changed, working_changed = installed_digest != baseline, working_digest is not None and working_digest != baseline
-    conflict = bool(installed_changed and working_changed and installed_digest != working_digest)
-    selected = working if working_changed and not conflict else installed
-    result = {"catalog_path": str(selected), "catalog_sha256": sha256(selected), "copy_conflict": conflict,
-              "needs_sync": sha256(selected) != baseline,
-              "working_copy_missing": bool(working and not working.exists()),
-              "memory_path": str(skill_root / ".local/Memory.pptx")}
+    selected, digest = installed, installed_digest
+    conflict = False
+    if (
+        working is not None
+        and working_digest is not None
+        and working_digest != baseline
+    ):
+        conflict = installed_digest not in {baseline, working_digest}
+        if not conflict:
+            selected, digest = working, working_digest
+    result = {
+        "catalog_path": str(selected),
+        "catalog_sha256": digest,
+        "copy_conflict": conflict,
+        "needs_sync": digest != baseline,
+        "working_copy_missing": working is not None and working_digest is None,
+        "memory_path": str(skill_root / ".local/Memory.pptx"),
+    }
     result.update(inspect_catalog(selected, read_history(skill_root)["records"]))
-    result["ready_for_use"] = not (conflict or result["needs_sync"] or result["needs_reconciliation"] or result["pending_pages"])
+    result["ready_for_use"] = not (
+        conflict
+        or result["needs_sync"]
+        or result["needs_reconciliation"]
+        or result["pending_pages"]
+    )
     return result
 
 

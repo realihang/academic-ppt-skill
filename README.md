@@ -38,6 +38,8 @@ Academic PPT 帮助你用 Codex 把论文、实验结果或已有幻灯片整理
 git clone https://github.com/realihang/academic-ppt-skill.git academic_ppt
 cd academic_ppt
 python -m pip install -r requirements.txt
+# 需要处理校徽或实验室标识时安装
+python -m pip install Pillow
 ```
 
 确认工作区没有待保留的修改后，可在仓库根目录执行 `git pull --ff-only` 更新。若 Codex 未识别，请检查安装路径是否为 `academic_ppt/SKILL.md`，再打开新会话。
@@ -164,12 +166,30 @@ python scripts/brand_logos.py apply --source work/final.pptx --output work/once.
 
 ## 辅助脚本
 
-在仓库根目录按需运行以下命令，每次使用新文件名输出。制作 4:3 起稿时，给复制命令加上 `--aspect-ratio 4:3`。
+先在仓库根目录运行只读检查。命令会显示元素库的页数、补充区状态，以及本机编辑副本是否与库内版本冲突。
 
 ```bash
-# 检查参考库
 python scripts/inspect_reference_state.py
+```
 
+```mermaid
+flowchart TD
+    A["检查元素库"] --> B{"退出码"}
+    B -->|0| C["可以开始选页"]
+    B -->|1| D["根据 error 检查文件与配置"]
+    B -->|2| E{"副本有冲突吗？"}
+    E -->|是| F["备份两份文件并比较差异"]
+    E -->|否| G["检查补充入口、待处理页及同步状态"]
+    D --> A
+    F --> G
+    G -->|整理完成| A
+```
+
+遇到 `copy_conflict=true` 时，请先按[参考库整理流程](references/library-workflow.md)合并修改。检查结果可能含本机路径、建议原文和备注，提交问题前请先脱敏。反馈记录只保存在仓库内的 `.local/`，请使用普通目录和文件，避免链接到共享资源。
+
+检查通过后，按需运行以下命令，每次使用新文件名输出。制作 4:3 起稿时，给复制命令加上 `--aspect-ratio 4:3`。
+
+```bash
 # 复制参考页
 python scripts/clone_slides.py --slides 1,2,3,4,5 --output work/draft.pptx
 
@@ -184,6 +204,12 @@ python scripts/refresh_page_numbers.py --source work/edited.pptx --output work/r
 ```
 
 ## 贡献与许可
+
+改动脚本后，在仓库根目录运行离线测试。安装 `Pillow` 后会一并检查封面标识。测试覆盖文件结构、页码、公式和参考库检查，实际放映效果仍需在 PowerPoint 中确认。
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 欢迎通过 [Issues](https://github.com/realihang/academic-ppt-skill/issues) 提出问题、排版建议或可复现的使用案例，也欢迎提交 [Pull Request](https://github.com/realihang/academic-ppt-skill/pulls)。
 

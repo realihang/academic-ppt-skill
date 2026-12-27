@@ -7,11 +7,14 @@ import json
 from pathlib import Path
 import posixpath
 from uuid import NAMESPACE_URL, uuid5
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 from lxml import etree as ET
 
-from finalize_presentation import apply_delivery_defaults
+if __package__:
+    from .finalize_presentation import apply_delivery_defaults
+else:
+    from finalize_presentation import apply_delivery_defaults
 
 P = 'http://schemas.openxmlformats.org/presentationml/2006/main'
 A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
@@ -316,7 +319,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         result = refresh(args.source, args.output)
-    except (OSError, ValueError, KeyError, ET.XMLSyntaxError) as error:
+    except (OSError, ValueError, KeyError, BadZipFile, ET.XMLSyntaxError) as error:
         parser.exit(1, f'{error}\n')
     print(json.dumps(result, ensure_ascii=False))
 

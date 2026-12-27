@@ -6,11 +6,14 @@ import argparse
 import json
 from pathlib import Path
 import re
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 from lxml import etree as E
 
-from finalize_presentation import apply_delivery_defaults
+if __package__:
+    from .finalize_presentation import apply_delivery_defaults
+else:
+    from finalize_presentation import apply_delivery_defaults
 
 
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -126,7 +129,13 @@ def main() -> None:
     parser.add_argument("--duration", type=int, default=350)
     parser.add_argument("--replace-existing", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(apply(args.source, args.output, args.duration, args.replace_existing), ensure_ascii=False))
+    try:
+        result = apply(
+            args.source, args.output, args.duration, args.replace_existing
+        )
+    except (OSError, ValueError, KeyError, BadZipFile, E.XMLSyntaxError) as error:
+        parser.exit(1, f"{error}\n")
+    print(json.dumps(result, ensure_ascii=False))
 
 
 if __name__ == "__main__":

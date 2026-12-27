@@ -1,14 +1,18 @@
 """Check numbering with hidden slides in both bundled templates."""
-import sys
 import unittest
 from pathlib import Path
 from zipfile import ZipFile
 
 from lxml import etree as ET
 
+from scripts.refresh_page_numbers import (
+    NS,
+    NUMBER_NAME,
+    apply_page_numbers,
+    ordered_slides,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'scripts'))
-from refresh_page_numbers import NS, NUMBER_NAME, apply_page_numbers, ordered_slides
 
 
 class PageNumberTest(unittest.TestCase):
